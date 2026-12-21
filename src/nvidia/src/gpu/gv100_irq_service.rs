@@ -1294,64 +1294,123 @@ impl StormGuardedServicer {
         }
 
         let mut hub_deferred_for_batch = false;
+        let mut hub_stuck_latch = false;
+        let mut hub_io_failed = false;
+        let mut hub_last_fault: Option<NonReplayableMmuFault> = None;
         if (self.active_mask & PMC_BIT_HUB) != 0 {
-            let hub_intr = io.read32(PFB_NISO_INTR)?;
-            if hub_intr != 0 && hub_intr != u32::MAX {
-                let non_rep_hub = hub_intr & GV100_HUB_NON_REPLAYABLE_INTR_MASK;
-                if non_rep_hub != 0 {
-                    outcome.hub_intr_serviced |= non_rep_hub;
-                    // Drain latched non-replayable / PRI MMU faults (`0x100e4c..0x100e60`,
-                    // matching stock 580.178.04 `kgmmuServicePriFaults_GV100` when buffer 0 is
-                    // disabled; stock divergence SD-32). Check `sink.can_accept()` BEFORE
-                    // W1C-clearing `VALID` or `PFB_NISO_INTR` so a full recovery batch leaves
-                    // the fault latched for the immediate next IRQ pass without dropping it or
-                    // quarantining HUB.
-                    let mut last_fault: Option<NonReplayableMmuFault> = None;
-                    for _ in 0..8u8 {
-                        let Some(fault) = peek_non_replayable_mmu_fault(io)? else {
-                            break;
-                        };
-                        if last_fault == Some(fault) {
-                            // Stuck VALID latch ignoring W1C: stop immediately so the
-                            // storm breaker quarantines PMC_BIT_HUB cleanly.
-                            break;
+            match io.read32(PFB_NISO_INTR) {
+                Err(_) => {
+                    // Contain HUB register read failures to PMC_BIT_HUB so PFIFO and
+                    // PGRAPH stall interrupts stay armed and serviceable.
+                    hub_io_failed = true;
+                }
+                Ok(hub_intr) if hub_intr != 0 && hub_intr != u32::MAX => {
+                    let non_rep_hub = hub_intr & GV100_HUB_NON_REPLAYABLE_INTR_MASK;
+                    if non_rep_hub != 0 {
+                        outcome.hub_intr_serviced |= non_rep_hub;
+                        // Drain latched non-replayable / PRI MMU faults (`0x100e4c..0x100e60`,
+                        // matching stock 580.178.04 `kgmmuServicePriFaults_GV100` when buffer 0 is
+                        // disabled; stock divergence SD-32). Check `sink.can_accept()` BEFORE
+                        // W1C-clearing `VALID` or `PFB_NISO_INTR` so a full recovery batch leaves
+                        // the fault latched for the immediate next IRQ pass without dropping it or
+                        // quarantining HUB.
+                        for _ in 0..8u8 {
+                            match peek_non_replayable_mmu_fault(io) {
+                                Err(_) => {
+                                    hub_io_failed = true;
+                                    break;
+                                }
+                                Ok(None) => break,
+                                Ok(Some(fault)) => {
+                                    if hub_last_fault == Some(fault) {
+                                        // Stuck VALID latch ignoring W1C: stop immediately so the
+                                        // storm breaker quarantines PMC_BIT_HUB cleanly.
+                                        hub_stuck_latch = true;
+                                        break;
+                                    }
+                                    if !sink.can_accept() {
+                                        hub_deferred_for_batch = true;
+                                        break;
+                                    }
+                                    if outcome.non_replayable_mmu_fault.is_none() {
+                                        outcome.non_replayable_mmu_fault = Some(fault);
+                                    }
+                                    if outcome.fatal_xid == 0 {
+                                        outcome.fatal_xid = XID_MMU_FAULT;
+                                        outcome.fatal_inst_ptr = fault.inst_ptr;
+                                    }
+                                    // Record BEFORE clearing VALID in hardware so a subsequent I/O
+                                    // error on `ack_non_replayable_mmu_fault` never loses identity.
+                                    sink.record_mmu_fault(fault, XID_MMU_FAULT);
+                                    if ack_non_replayable_mmu_fault(io).is_err() {
+                                        hub_io_failed = true;
+                                        break;
+                                    }
+                                    hub_last_fault = Some(fault);
+                                }
+                            }
                         }
-                        if !sink.can_accept() {
-                            hub_deferred_for_batch = true;
-                            break;
+                        // If the 8-fault drain cap ended with a distinct fault still latched,
+                        // keep HUB pending for the next IRQ pass instead of quarantining it.
+                        if !hub_io_failed && !hub_stuck_latch && !hub_deferred_for_batch {
+                            match peek_non_replayable_mmu_fault(io) {
+                                Err(_) => hub_io_failed = true,
+                                Ok(Some(next)) if hub_last_fault != Some(next) => {
+                                    hub_deferred_for_batch = true;
+                                }
+                                Ok(Some(_)) => {
+                                    hub_stuck_latch = true;
+                                }
+                                Ok(None) => {}
+                            }
                         }
-                        if outcome.non_replayable_mmu_fault.is_none() {
-                            outcome.non_replayable_mmu_fault = Some(fault);
+                        if !hub_io_failed && !hub_deferred_for_batch {
+                            if io.write32(PFB_NISO_INTR, non_rep_hub).is_err() {
+                                hub_io_failed = true;
+                            }
                         }
-                        if outcome.fatal_xid == 0 {
-                            outcome.fatal_xid = XID_MMU_FAULT;
-                            outcome.fatal_inst_ptr = fault.inst_ptr;
-                        }
-                        // Record BEFORE clearing VALID in hardware so a subsequent I/O error
-                        // on `ack_non_replayable_mmu_fault` never loses the fault identity.
-                        sink.record_mmu_fault(fault, XID_MMU_FAULT);
-                        ack_non_replayable_mmu_fault(io)?;
-                        last_fault = Some(fault);
-                    }
-                    if !hub_deferred_for_batch {
-                        io.write32(PFB_NISO_INTR, non_rep_hub)?;
                     }
                 }
+                Ok(_) => {}
             }
         }
 
         // Storm breaker: any bit still asserted in NV_PMC_INTR_0 is quarantined out of
         // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR == 0x10`),
         // a PGRAPH/PFIFO/HUB fault intentionally deferred because the caller's fatal batch
-        // reached capacity (to be drained on the immediate next IRQ pass), or a racing PGRAPH
+        // or drain cap was reached, a newly arrived distinct HUB fault, or a racing PGRAPH
         // interrupt arriving after `PGRAPH_INTR` already drained to 0.
+        let active_mask = self.active_mask;
+        let resolve_hub_remaining = |io: &mut _, remaining: &mut u32, hub_io_failed: &mut bool| {
+            if *hub_io_failed && (active_mask & PMC_BIT_HUB) != 0 {
+                *remaining |= PMC_BIT_HUB;
+                return;
+            }
+            if (*remaining & PMC_BIT_HUB) == 0 {
+                return;
+            }
+            if hub_deferred_for_batch {
+                *remaining &= !PMC_BIT_HUB;
+                return;
+            }
+            if hub_stuck_latch {
+                return;
+            }
+            match peek_non_replayable_mmu_fault(io) {
+                Ok(Some(fresh)) if hub_last_fault != Some(fresh) => {
+                    *remaining &= !PMC_BIT_HUB;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    *hub_io_failed = true;
+                }
+            }
+        };
         let mut remaining = io.read32(PMC_INTR_0)? & self.active_mask;
         if (remaining & PMC_BIT_PFIFO) != 0 && pfifo_deferred_for_batch {
             remaining &= !PMC_BIT_PFIFO;
         }
-        if (remaining & PMC_BIT_HUB) != 0 && hub_deferred_for_batch {
-            remaining &= !PMC_BIT_HUB;
-        }
+        resolve_hub_remaining(io, &mut remaining, &mut hub_io_failed);
         if (remaining & PMC_BIT_PGRAPH) != 0 {
             if pgraph_deferred_for_batch {
                 remaining &= !PMC_BIT_PGRAPH;
@@ -1366,9 +1425,7 @@ impl StormGuardedServicer {
                     if (remaining & PMC_BIT_PFIFO) != 0 && pfifo_deferred_for_batch {
                         remaining &= !PMC_BIT_PFIFO;
                     }
-                    if (remaining & PMC_BIT_HUB) != 0 && hub_deferred_for_batch {
-                        remaining &= !PMC_BIT_HUB;
-                    }
+                    resolve_hub_remaining(io, &mut remaining, &mut hub_io_failed);
                     if (remaining & PMC_BIT_PGRAPH) != 0 {
                         if pgraph_deferred_for_batch {
                             remaining &= !PMC_BIT_PGRAPH;
@@ -1385,6 +1442,9 @@ impl StormGuardedServicer {
         if remaining != 0 {
             self.active_mask &= !remaining;
             self.stuck_mask |= remaining;
+            if (remaining & PMC_BIT_HUB) != 0 {
+                let _ = io.write32(PFB_NISO_INTR_EN_CLEAR, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
+            }
             io.write32(PMC_INTR_EN_CLEAR_0, remaining)?;
         }
         outcome.stuck_mask = self.stuck_mask;
@@ -3651,7 +3711,8 @@ mod tests {
         );
         assert!(gpu.queue.is_empty());
 
-        // 3. Bus-error snapshot (inst_lo == u32::MAX) returns timeout error WITHOUT clearing VALID.
+        // 3. Bus-error snapshot (inst_lo == u32::MAX) quarantines ONLY PMC_BIT_HUB without
+        //    clearing VALID or disarming PFIFO/PGRAPH.
         let mut err_gpu = QueuedPriFaultGpu {
             queue: std::collections::VecDeque::from([f1]),
             extra_niso_bits: 0,
@@ -3659,10 +3720,117 @@ mod tests {
             bus_err_inst_lo: true,
         };
         let mut out3 = ServiceOutcome::default();
-        assert_eq!(
-            svc.thread_service_into_with_sink(&mut err_gpu, &mut out3, &mut sink),
-            Err(NvStatus(0x0000_0065))
-        );
+        svc.thread_service_into_with_sink(&mut err_gpu, &mut out3, &mut sink)
+            .expect("HUB read failure is contained to PMC_BIT_HUB");
+        assert_eq!(out3.stuck_mask, PMC_BIT_HUB);
+        assert_eq!(out3.rearmed_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         assert_eq!(err_gpu.queue.len(), 1);
+
+        // 4. Nine distinct faults: 8 drain in pass 1, HUB is deferred (not quarantined), and
+        //    the 9th fault drains cleanly in pass 2.
+        let mut nine_faults = std::collections::VecDeque::new();
+        for i in 0..9u64 {
+            nine_faults.push_back(NonReplayableMmuFault {
+                fault_va: 0x0000_7f01_0000_0000 + (i << 16),
+                inst_ptr: 0x0000_0007_fc10_0000,
+                fault_info: 0x3300_0000 | (i as u32),
+                fault_status: MMU_FAULT_STATUS_VALID,
+            });
+        }
+        let mut burst_gpu = QueuedPriFaultGpu {
+            queue: nine_faults,
+            extra_niso_bits: 0,
+            pmc_en: 0,
+            bus_err_inst_lo: false,
+        };
+        let mut burst_svc = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
+        let mut burst_sink = CappedSink {
+            cap: 16,
+            faults: std::vec::Vec::new(),
+        };
+        let mut out4 = ServiceOutcome::default();
+        burst_svc
+            .thread_service_into_with_sink(&mut burst_gpu, &mut out4, &mut burst_sink)
+            .unwrap();
+        assert_eq!(out4.stuck_mask, 0);
+        assert_eq!(out4.rearmed_mask, GV100_LIVE_IRQ_MASK);
+        assert_eq!(burst_sink.faults.len(), 8);
+        assert_eq!(burst_gpu.queue.len(), 1);
+
+        let mut out5 = ServiceOutcome::default();
+        burst_svc
+            .thread_service_into_with_sink(&mut burst_gpu, &mut out5, &mut burst_sink)
+            .unwrap();
+        assert_eq!(out5.stuck_mask, 0);
+        assert_eq!(out5.rearmed_mask, GV100_LIVE_IRQ_MASK);
+        assert_eq!(burst_sink.faults.len(), 9);
+        assert!(burst_gpu.queue.is_empty());
+
+        // 5. A fault arriving after the initial PFB_NISO_INTR read returned 0 must NOT
+        //    quarantine PMC_BIT_HUB; a stuck identical latch that ignores W1C MUST quarantine it.
+        struct LateArrivalAndStuckGpu {
+            mode_late_arrival: bool,
+            niso_reads: u32,
+            fault: NonReplayableMmuFault,
+            pmc_en: u32,
+        }
+        impl RegisterIo for LateArrivalAndStuckGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PFB_NISO_INTR => {
+                        self.niso_reads += 1;
+                        if self.mode_late_arrival && self.niso_reads == 1 {
+                            Ok(0)
+                        } else {
+                            Ok(PFB_NISO_INTR_MMU_OTHER_FAULT_NOTIFY)
+                        }
+                    }
+                    PMC_INTR_0 => Ok(PMC_BIT_HUB),
+                    PMC_INTR_EN_0 => Ok(self.pmc_en),
+                    MMU_FAULT_STATUS => Ok(self.fault.fault_status | MMU_FAULT_STATUS_VALID),
+                    MMU_FAULT_ADDR_LO => Ok(self.fault.fault_va as u32),
+                    MMU_FAULT_ADDR_HI => Ok((self.fault.fault_va >> 32) as u32),
+                    MMU_FAULT_INST_LO => Ok(self.fault.inst_ptr as u32),
+                    MMU_FAULT_INST_HI => Ok((self.fault.inst_ptr >> 32) as u32),
+                    MMU_FAULT_INFO => Ok(self.fault.fault_info),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_SET_0 => self.pmc_en |= value,
+                    PMC_INTR_EN_CLEAR_0 => self.pmc_en &= !value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut late_gpu = LateArrivalAndStuckGpu {
+            mode_late_arrival: true,
+            niso_reads: 0,
+            fault: f1,
+            pmc_en: 0,
+        };
+        let mut late_svc = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
+        let mut late_out = ServiceOutcome::default();
+        late_svc
+            .thread_service_into_with_sink(&mut late_gpu, &mut late_out, &mut burst_sink)
+            .unwrap();
+        assert_eq!(late_out.stuck_mask, 0);
+        assert_eq!(late_out.rearmed_mask, GV100_LIVE_IRQ_MASK);
+
+        let mut stuck_gpu = LateArrivalAndStuckGpu {
+            mode_late_arrival: false,
+            niso_reads: 0,
+            fault: f1,
+            pmc_en: 0,
+        };
+        let mut stuck_svc = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
+        let mut stuck_out = ServiceOutcome::default();
+        stuck_svc
+            .thread_service_into_with_sink(&mut stuck_gpu, &mut stuck_out, &mut burst_sink)
+            .unwrap();
+        assert_eq!(stuck_out.stuck_mask, PMC_BIT_HUB);
+        assert_eq!(stuck_out.rearmed_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
     }
 }

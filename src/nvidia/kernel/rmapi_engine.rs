@@ -2269,16 +2269,26 @@ impl LiveEngine {
     }
 
     /// Arms storm-guarded PFIFO/PGRAPH (and on GV100, non-replayable HUB MMU) PCI interrupts
-    /// when `live_pci_irq=1`.
+    /// when `live_pci_irq=1`, scheduling any fatal PGRAPH/PFIFO/HUB faults observed during the
+    /// initial servicer probe to the deferred RC worker so no pending fault is silently discarded.
     #[inline(never)]
     pub fn arm_pgraph_irq(&mut self) {
-        self.arm_pgraph_irq_capturing(None);
+        let mut follow_up = FatalFaultBatch::new(self.gpu_id);
+        self.arm_pgraph_irq_capturing(&mut follow_up);
+        #[cfg(not(nv_rs_edu_guest))]
+        if follow_up.len() != 0 {
+            // SAFETY: `nv_rs_rmapi_schedule_pgraph_rc_fault` acquires only the leaf spinlock
+            // `nv_rs_pgraph_rc_lock` and schedules work without re-entering `LIVE_ENGINES`.
+            unsafe { schedule_pgraph_rc_batch(self.gpu_id, self.runtime_gen, &mut follow_up) };
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = follow_up;
     }
 
     /// Variant of [`Self::arm_pgraph_irq`] that forwards any fatal PGRAPH/PFIFO/HUB faults
     /// cleared during initial servicer probing into `follow_up`.
     #[inline(never)]
-    pub(crate) fn arm_pgraph_irq_capturing(&mut self, follow_up: Option<&mut FatalFaultBatch>) {
+    pub(crate) fn arm_pgraph_irq_capturing(&mut self, follow_up: &mut FatalFaultBatch) {
         // with nvdriver's own interrupt service off, the GV100's engine non-stall interrupts still become RM events
         // (ga10x_events.rs) on the GPU's cold IRQ owner
         #[cfg(not(nv_rs_edu_guest))]
@@ -2307,13 +2317,9 @@ impl LiveEngine {
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             let _ = self.write32(PFB_NISO_INTR_EN_SET, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
         }
-        if let Some(batch) = follow_up {
-            batch.set_gpu_id(self.gpu_id);
-            let mut outcome = ServiceOutcome::default();
-            let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
-        } else {
-            let _ = servicer.thread_service(self);
-        }
+        follow_up.set_gpu_id(self.gpu_id);
+        let mut outcome = ServiceOutcome::default();
+        let _ = servicer.thread_service_into_with_sink(self, &mut outcome, follow_up);
         self.irq_servicer = servicer;
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
             && (self.irq_servicer.active_mask & PMC_BIT_HUB) == 0
@@ -9325,6 +9331,51 @@ impl LiveEngine {
         let _ = ack_non_replayable_mmu_fault(&mut io);
     }
 
+    /// Drains and retires any latched GV100 non-replayable HUB MMU fault targeting
+    /// `inst_ptr` before its instance block is returned to the allocator, preventing a
+    /// deferred capture from later misattributing the fault to a successor channel that
+    /// reuses `inst_ptr`. Retired latches are still logged via the diagnostic (`inst_ptr = 0`)
+    /// Xid 31 path without touching any live runlist.
+    #[inline(never)]
+    fn retire_gv100_mmu_fault_for_inst(&self, inst_ptr: u64) {
+        if self.pci.is_null() || inst_ptr == 0 {
+            return;
+        }
+        let mut io = IrqCheckedIo(self.pci);
+        let mut last_fault: Option<NonReplayableMmuFault> = None;
+        for _ in 0..8u8 {
+            let Ok(Some(fault)) = peek_non_replayable_mmu_fault(&mut io) else {
+                break;
+            };
+            if fault.inst_ptr != inst_ptr || last_fault == Some(fault) {
+                break;
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0 {
+                let va_hi = (fault.fault_va >> 32) as u32;
+                let va_lo = fault.fault_va as u32;
+                // SAFETY: pure C spinlock-protected workqueue enqueue to the dedicated
+                // diagnostic slot (`inst_ptr = 0`, `reservation_epoch = 0`).
+                unsafe {
+                    nv_rs_rmapi_schedule_pgraph_rc_fault(
+                        self.gpu_id,
+                        self.runtime_gen,
+                        0,
+                        XID_MMU_FAULT,
+                        va_hi,
+                        va_lo,
+                        fault.fault_info,
+                        0,
+                    );
+                }
+            }
+            if ack_non_replayable_mmu_fault(&mut io).is_err() {
+                break;
+            }
+            last_fault = Some(fault);
+        }
+    }
+
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`), GV100 non-replayable
     /// HUB MMU faults (`0x100e4c..0x100e60`), and PGRAPH interrupts/SW methods (`0x400100`,
     /// `_nv032696rm` -> `_nv031677rm`: `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`,
@@ -10281,6 +10332,9 @@ impl Engine for LiveEngine {
             }
             #[cfg(nv_rs_edu_guest)]
             let _ = gpu;
+            if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+                self.retire_gv100_mmu_fault_for_inst(instance.address);
+            }
             self.release_block(instance.address);
         }
     }
@@ -25427,7 +25481,27 @@ mod tests {
         );
         assert!(mock_writes_to(0x10_0e60).contains(&0x8000_0000));
 
-        // 4. Teardown drop helper clears 0x100e60 without queueing RC work.
+        // 4. Retiring an instance block clears any latched HUB fault for that inst_ptr
+        //    (logging it as diagnostic inst_ptr == 0) while leaving unrelated channels alone.
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e60, 0x8000_0002);
+            m.plain_regs.insert(0x10_0e54, 0xabcd_0000);
+            m.plain_regs.insert(0x10_0e58, 0x0000_0003);
+            m.reg_writes.clear();
+        });
+        eng.retire_gv100_mmu_fault_for_inst(0x0000_0004_0000_0000);
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert!(mock_writes_to(0x10_0e60).is_empty());
+
+        eng.retire_gv100_mmu_fault_for_inst(0x0000_0003_abcd_0000);
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(0, XID_MMU_FAULT, 0x0000_007f, 0x1234_5000, 0xdead_beef)]
+        );
+        assert!(mock_writes_to(0x10_0e60).contains(&0x8000_0000));
+
+        // 5. Teardown drop helper clears 0x100e60 without queueing RC work.
         SCHEDULED_RC.with(|v| v.borrow_mut().clear());
         mock.with(|m| {
             m.plain_regs.insert(0x10_0e60, 0x8000_0002);

@@ -13774,6 +13774,21 @@ static bool nv_rs_pgraph_rc_inflight_is_stale(void)
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
 static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
 
+/* Returns whether a queued slot represents the same coalescable fault identity.
+ * For Xid 31 (non-replayable MMU fault), FaultVA is packed in ex_mask:detail, so
+ * only exact duplicate VAs coalesce and distinct faulting addresses remain queued. */
+static bool nv_rs_pgraph_rc_req_matches(const struct nv_rs_pgraph_rc_req *slot,
+                                        u64 runtime_gen, u64 inst_ptr,
+                                        u32 xid_code, u32 ex_mask, u32 detail)
+{
+    if (slot->runtime_gen != runtime_gen || slot->inst_ptr != inst_ptr ||
+        slot->xid_code != xid_code)
+        return false;
+    if (xid_code == 31u)
+        return slot->ex_mask == ex_mask && slot->detail == detail;
+    return true;
+}
+
 /* Folds another request for the same runtime, instance and Xid into a queued one. An Xid 31
  * (non-replayable MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in
  * warp_esr, so the first record is kept whole rather than combining address words of different
@@ -13978,8 +13993,8 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
     for (i = 0; i < q->count; i++) {
         u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
         struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
-        if (slot->runtime_gen == req->runtime_gen && slot->inst_ptr == req->inst_ptr &&
-            slot->xid_code == req->xid_code) {
+        if (nv_rs_pgraph_rc_req_matches(slot, req->runtime_gen, req->inst_ptr,
+                                        req->xid_code, req->ex_mask, req->detail)) {
             nv_rs_pgraph_rc_merge_slot(slot, req->ex_mask, req->detail, req->warp_esr);
             if (req->retries > slot->retries)
                 slot->retries = req->retries;
@@ -14246,9 +14261,19 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         /* Diagnostic-only records (no valid FECS_CURRENT_CTX) use the GPU's dedicated
          * slot so they never consume actionable recovery capacity or overwrite another GPU. */
         if (inst_ptr == 0) {
-            if (q->diag_valid && q->diag_req.runtime_gen == runtime_gen &&
-                q->diag_req.xid_code == xid_code) {
+            if (q->diag_valid &&
+                nv_rs_pgraph_rc_req_matches(&q->diag_req, runtime_gen, 0, xid_code,
+                                            ex_mask, detail)) {
                 nv_rs_pgraph_rc_merge_slot(&q->diag_req, ex_mask, detail, warp_esr);
+            } else if (q->diag_valid && xid_code == 31u &&
+                       q->diag_req.xid_code == 31u &&
+                       q->diag_req.runtime_gen == runtime_gen) {
+                /* Distinct unattributable Xid 31 VA arrived while the single diagnostic slot
+                 * still holds an unlogged Xid 31: keep the first record and count the drop
+                 * explicitly with the latest VA in dropped_sample. */
+                q->dropped_count++;
+                nv_rs_pgraph_rc_fill_req(&q->dropped_sample, gpu_id, runtime_gen, 0, xid_code,
+                                         ex_mask, detail, warp_esr, 0);
             } else {
                 nv_rs_pgraph_rc_fill_req(&q->diag_req, gpu_id, runtime_gen, 0, xid_code,
                                          ex_mask, detail, warp_esr, 0);
@@ -14261,8 +14286,8 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         for (i = 0; i < q->count; i++) {
             u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
             struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
-            if (slot->runtime_gen == runtime_gen && slot->inst_ptr == inst_ptr &&
-                slot->xid_code == xid_code) {
+            if (nv_rs_pgraph_rc_req_matches(slot, runtime_gen, inst_ptr, xid_code,
+                                            ex_mask, detail)) {
                 nv_rs_pgraph_rc_merge_slot(slot, ex_mask, detail, warp_esr);
                 queued = true;
                 break;

@@ -14265,12 +14265,10 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
                 nv_rs_pgraph_rc_req_matches(&q->diag_req, runtime_gen, 0, xid_code,
                                             ex_mask, detail)) {
                 nv_rs_pgraph_rc_merge_slot(&q->diag_req, ex_mask, detail, warp_esr);
-            } else if (q->diag_valid && xid_code == 31u &&
-                       q->diag_req.xid_code == 31u &&
-                       q->diag_req.runtime_gen == runtime_gen) {
-                /* Distinct unattributable Xid 31 VA arrived while the single diagnostic slot
-                 * still holds an unlogged Xid 31: keep the first record and count the drop
-                 * explicitly with the latest VA in dropped_sample. */
+            } else if (q->diag_valid && q->diag_req.runtime_gen == runtime_gen) {
+                /* A distinct unattributable fault (same or different Xid class) arrived while
+                 * the single diagnostic slot still holds an unlogged record for this runtime:
+                 * keep the earlier record and count the overflow explicitly in dropped_sample. */
                 q->dropped_count++;
                 nv_rs_pgraph_rc_fill_req(&q->dropped_sample, gpu_id, runtime_gen, 0, xid_code,
                                          ex_mask, detail, warp_esr, 0);

@@ -13655,6 +13655,10 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
                    bdf, xid_code, chid, tsg_id, warp_esr,
                    (u32)(fault_info >> 32), (u32)fault_info,
                    (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
+        } else if (xid_code == 31u) {
+            pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, FaultVA 0x%llx info=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+                   bdf, xid_code, chid, tsg_id, (unsigned long long)fault_info, warp_esr,
+                   (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
         } else {
             pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                    bdf, xid_code, chid, tsg_id, (unsigned long long)fault_info, warp_esr,
@@ -13771,8 +13775,9 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
 static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
 
 /* Folds another request for the same runtime, instance and Xid into a queued one. An Xid 31
- * (Pascal MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so
- * the first record is kept whole rather than combining address words of different faults. */
+ * (non-replayable MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in
+ * warp_esr, so the first record is kept whole rather than combining address words of different
+ * faults. */
 static void nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot,
                                        u32 ex_mask, u32 detail, u32 warp_esr)
 {
@@ -14078,6 +14083,13 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                     (diag_req.gpu_id >> 16) & 0xffffu, (diag_req.gpu_id >> 8) & 0xffu,
                     diag_req.gpu_id & 0xffu, diag_req.xid_code, diag_req.warp_esr,
                     diag_req.ex_mask, diag_req.detail);
+            } else if (diag_req.xid_code == 31u) {
+                u64 fault_va = ((u64)diag_req.ex_mask << 32) | (u64)diag_req.detail;
+                pr_err_ratelimited(
+                    "NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, HUB MMU fault without valid channel instance (FaultVA 0x%llx info=0x%x)\n",
+                    (diag_req.gpu_id >> 16) & 0xffffu, (diag_req.gpu_id >> 8) & 0xffu,
+                    diag_req.gpu_id & 0xffu, diag_req.xid_code,
+                    (unsigned long long)fault_va, diag_req.warp_esr);
             } else {
                 pr_err_ratelimited(
                     "NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH fatal exception without valid FECS_CURRENT_CTX (ex=0x%x detail=0x%x warp_esr=0x%x)\n",

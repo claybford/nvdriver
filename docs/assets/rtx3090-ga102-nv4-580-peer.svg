@@ -22,7 +22,7 @@
   <rect class="panel" x="16" y="14" width="1168" height="118" rx="8" />
   <text class="title" x="32" y="42">2× GeForce RTX 3090 (GA102, NV4) · Stock 620.85.02 vs. nvidia_rs 580.178.04 (master 2cef8910)</text>
   <text class="subtitle" x="32" y="64">P2P capability OFF: can_access_peer 0 both ways · peer copies 6.27–6.34 GB/s (host-staged) · stock NV4 52.8 / 44–48 GB/s</text>
-  <text class="meta" x="32" y="84">Bare metal, both GA102s on nvidia_rs from boot (stock nvidia blacklisted), default module params, NV4 bridge attached, kernel 7.3.8-1-cachyos; 1 GiB values in GB/s</text>
+  <text class="meta" x="32" y="84">Bare metal, both GA102s on nvidia_rs from boot (stock nvidia blacklisted), explicit pci_target override (module default *), other params default, NV4 bridge attached, kernel 7.3.8-1-cachyos; 1 GiB values in GB/s</text>
   <rect x="32" y="98" width="11" height="11" rx="2" fill="#10b981" />
   <text class="legend-txt" x="49" y="108">Stock 620.85.02 peer (1 GiB, run 1)</text>
   <rect x="330" y="98" width="11" height="11" rx="2" fill="#f59e0b" />
@@ -82,6 +82,6 @@
   <text class="note-txt" x="32" y="572">• D2D control: nvidia_rs 418.8 GB/s (256 MiB 396.7); stock 368.5 / 349.4 GB/s. Device memory and H2D/D2H are healthy; only the peer path is off.</text>
   <text class="note-txt" x="32" y="592">• Cause split open: translating IOMMU (boot logged "Default domain type: Translated") vs GA102 NVLink training/reporting (explicit bring-up is GV100-keyed). Candidate next test: same boot with iommu=pt.</text>
   <text class="note-txt" x="32" y="612">• Source [A]: p2p_get_caps_v2 (rmapi/client.rs) reports zero caps unless reciprocal active NVLink or pcie_p2p_allowed; pcie_p2p_allowed_pair (rmapi/system.rs) needs force_p2p (default 0x11) and no translating IOMMU.</text>
-  <text class="meta" x="32" y="638">Tested 2026-12-22 · master 2cef8910 (bare master) · 580.178.04 firmware/userspace · nvidia_rs.ko sha256 9ab23e0a…46cf1c · single run, default params · no display modules, no suspend, no PyTorch/NCCL</text>
+  <text class="meta" x="32" y="638">Tested 2026-12-22 · master 2cef8910 (bare master) · 580.178.04 firmware/userspace · nvidia_rs.ko sha256 9ab23e0a…46cf1c · single run, pci_target override, other params default · no display modules, no suspend, no PyTorch/NCCL</text>
   <text class="meta" x="32" y="656">Raw logs: run.log, dmesg, nvidia-smi, cuda-smoke, peer-bench. Host identifiers redacted (hostname, user, local paths, disk and GPU UUIDs).</text>
 </svg>

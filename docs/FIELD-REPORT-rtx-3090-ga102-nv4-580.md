@@ -6,7 +6,7 @@ Status: **observed on physical silicon, 2026-12-22.** Tested `master` `2cef8910f
 - **Peer path (P2):** with the NV4 bridge physically attached, `can_access_peer` is `0` both ways and all P2P attributes (`perfrank`, `access`, `atomics`) are `0`. Peer copies run at **6.27–6.34 GB/s both directions** — about half the same run's `13.47` / `13.56 GB/s` H2D/D2H controls, i.e. host-staged — against the same pair's stock NV4 baseline of **52.8 / 44–48 GB/s**. D2D control `396.7` / `418.8 GB/s`; every peer row `VERIFY_OK`. **P2P capability is off, not a slower NVLink.**
 - **Open:** the cause split is open — the boot used a translating IOMMU (`iommu: Default domain type: Translated`) and the in-tree NVLink bring-up is GV100-keyed. A candidate next test is the same boot with `iommu=pt` plus an NVLink-reporting check. Not covered here: display/KMS modules, suspend, PyTorch/NCCL, load/thermal soak, repeat runs.
 
-### Reproducibility & PR Stack Scope
+## Reproducibility & PR Stack Scope
 
 Tested on bare `master` `2cef8910ff05d82c671f9ec2a82ccf5faff56442`; no PRs were stacked. Upstream `master` has since advanced (`f4e71a4a`, 2026-12-22), so these results were **not** re-run on the newer tip. The host was booted into a dedicated entry with `nvdriver.whole=1 rd.driver.blacklist=nvidia,nvidia-modeset,nvidia-drm,nvidia-uvm module_blacklist=nvidia,nvidia_uvm,nvidia_modeset,nvidia_drm`, so no stock `nvidia` module bound either GPU; the desktop ran on `simpledrm` (no `nvidia-drm`), and a plain reboot returned the stock `620.85.02` session.
 
@@ -21,13 +21,13 @@ Tags: `[O]` observed on physical hardware, `[A]` read from the tree. Host identi
 | Item | Value |
 |---|---|
 | GPUs | 2× `NVIDIA GeForce RTX 3090` (GA102), `10de:2204`, 24576 MiB each, VBIOS `94.02.42.C0.06` (test card `0b`); `0000:0b:00.0` (headless) + `0000:0c:00.0` (display) |
-| Link / bus | NV4 bridge attached (`nvidia-smi topo -m` reports NV4; `nvlink -s` shows 4 links at 14.062 GB/s per GPU, 56.248 GB/s unidirectional ceiling); PCIe Gen4 x8 current / Gen4 x16 max on both cards; BAR1 32 GiB on `0b` (ReBAR enabled in firmware) |
+| Link / bus | NV4 bridge attached — observed under the stock `620.85.02` reference: `nvidia-smi topo -m` reports NV4, `nvlink -s` shows 4 links at 14.062 GB/s per GPU (56.248 GB/s unidirectional ceiling); NVLink training/reporting under `nvidia_rs` was not established (see §3). PCIe Gen4 x8 current / Gen4 x16 max on both cards; BAR1 32 GiB on `0b` (ReBAR enabled in firmware) |
 | Host CPU | AMD Ryzen 9 5950X |
 | OS / kernel | EndeavourOS (Arch) with CachyOS repos; Linux `7.3.8-1-cachyos` |
 | IOMMU | AMD-Vi (`ivhd0`), enabled; GPU functions in isolated groups 28 (`0b`) / 29 (`0c`); boot logged `iommu: Default domain type: Translated` |
 | Stock reference | NVIDIA open kernel modules `620.85.02` (same rig, measured 2026-12-12 on kernel `7.3.7-2-cachyos` and re-measured 2026-12-13 on `7.3.8-1-cachyos`) |
 | `nvidia_rs` build | `master` `2cef8910ff05d82c671f9ec2a82ccf5faff56442`; `nvidia_rs.ko` sha256 `9ab23e0ac07f7e2d7d1f97de395d62b02a99a01306356299438ee3b16046cf1c`; offline gate (`make check`, `make modules`, `tools/check_kernel_module.py`) passed on 2026-12-21 |
-| Module parameters | defaults: `pci_target=0000:0b:00.0,0000:0c:00.0 runtime_engines=1` (`force_p2p`, `dyn_bar1_p2p`, `enable_resizable_bar` left at defaults) |
+| Module parameters | `pci_target=0000:0b:00.0,0000:0c:00.0` passed explicitly — the module default is `*`; `runtime_engines=1` (default); `force_p2p`, `dyn_bar1_p2p`, `enable_resizable_bar` left at defaults |
 | Firmware / userspace | `580.178.04` (`gsp_ga10x.bin` + SHA-matched `libcuda`/`libnvidia-ml`/`nvidia-smi`) |
 
 ---
@@ -40,7 +40,7 @@ Tags: `[O]` observed on physical hardware, `[A]` read from the tree. Host identi
    insmod nvidia_rs.ko pci_target=0000:0b:00.0,0000:0c:00.0 runtime_engines=1
    tools/bind_dev_nodes.sh --bind
    ```
-   The first client open is what arms the runtime engines and boots GSP-RM.
+   The `pci_target` list is passed explicitly (the module default is `*`). The first client open is what arms the runtime engines and boots GSP-RM.
 3. With the staged `580.178.04` userspace on `LD_LIBRARY_PATH`:
    - `nvidia-smi -L` and `nvidia-smi --query-gpu=index,name,driver_version,memory.total,pci.bus_id` (first open);
    - `python3 tools/vm/ga10x_cuda_smoke.py` (CUDA driver-API smoke, PTX JIT, exit 0);
@@ -126,18 +126,18 @@ The stock baseline was re-measured on kernel `7.3.8-1-cachyos` on 2026-12-13: `0
 - **Capability off, not merely slow.** The nvdriver peer copies (`~6.3 GB/s`) are about half the H2D/D2H controls (`13.47` / `13.56 GB/s`), consistent with host-staged transfers; the stock NV4 baseline on the same bridge is `52.8` / `44–48 GB/s`. `can_access_peer` is `0` both ways and the P2P attributes are zero.
 - **Where the zero comes from `[A]`:** in `p2p_get_caps_v2` (`src/nvidia/src/rmapi/client.rs`) a multi-GPU row reports all-zero caps unless every pair has reciprocal active NVLink (`has_reciprocal_nvlink`, via `nvlink_mask_between`) or `pcie_p2p_allowed`. The kernel `GpuTable::pcie_p2p_allowed_pair` (`src/nvidia/src/rmapi/system.rs`) requires `force_p2p` (module param default `0x11`, `kernel-open/nvidia/rmapi_node.c`) **and** neither GPU behind a translating IOMMU (`translating_iommu`, set from `nv_rs_dev_has_translating_iommu` in `kernel-open/nvidia/rmapi_node.c`, which tests `iommu_get_domain_for_dev(dev)->type != IOMMU_DOMAIN_IDENTITY`). This boot logged `iommu: Default domain type: Translated` behind AMD-Vi, and none of `force_p2p`, `dyn_bar1_p2p`, `enable_resizable_bar` were overridden.
 - **The NVLink half is also open `[A]`:** no NVLink training/active-link log appeared in `dmesg`; the explicit runtime bring-up (`runtime_nvlink_boot` in `src/nvidia/kernel/pmu_bringup.rs`) is gated on `nvlink_gv100::has_nvlink_ioctrl`. Whether GA102 NVLink is trained/reported on this path is therefore not established by this run.
-- **Not a defect claim.** This is single-run field evidence on default parameters. The candidate next split is the same whole-machine boot with `iommu=pt` (identity domain) plus an NVLink-reporting check, to separate the translating-IOMMU half from the NVLink half.
+- **Not a defect claim.** This is single-run field evidence on default parameters apart from the explicit `pci_target` override. The candidate next split is the same whole-machine boot with `iommu=pt` (identity domain) plus an NVLink-reporting check, to separate the translating-IOMMU half from the NVLink half.
 
 ---
 
 ## Caveats & not covered
 
-- **Single run**, one boot, default module parameters; no repeat runs / variance analysis.
+- **Single run**, one boot, `pci_target` passed explicitly (module default `*`), all other module parameters default; no repeat runs / variance analysis.
 - **No display/KMS:** no `nvidia_rs_modeset`/`nvidia_rs_drm`; the desktop stayed on `simpledrm`. Both GPUs, including the display GPU `0c`, were on `nvidia_rs` in this dedicated boot (it was not driving a compositor). Display and display-resume parity are not tested.
 - **No suspend/resume** test; no RTD3.
 - **No PyTorch, NCCL, Ollama or sustained CUDA load**; the smoke is the in-tree `tools/vm/ga10x_cuda_smoke.py`, not the CUDA Parity Suite.
 - **Different userspace across arms:** stock reference `620.85.02` vs `nvidia_rs` `580.178.04` (the pairing `master` supports on GA102). The within-run H2D/D2H controls are the like-for-like host path.
-- The **NV4 link mask / P2P capability** result above is specific to the translating-IOMMU boot and default params; it does not establish that GA102/NV4 works or fails with `iommu=pt` or a trained link.
+- The **NV4 link mask / P2P capability** result above is specific to the translating-IOMMU boot and the parameters above (`pci_target` override, all others default); it does not establish that GA102/NV4 works or fails with `iommu=pt` or a trained link.
 
 ---
 

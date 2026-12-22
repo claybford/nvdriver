@@ -21,7 +21,7 @@ Tags: `[O]` observed on physical hardware, `[A]` read from the tree. Host identi
 | Item | Value |
 |---|---|
 | GPUs | 2× `NVIDIA GeForce RTX 3090` (GA102), `10de:2204`, 24576 MiB each, VBIOS `94.02.42.C0.06` (test card `0b`); `0000:0b:00.0` (headless) + `0000:0c:00.0` (display) |
-| Link / bus | NV4 bridge attached — observed under the stock `620.85.02` reference: `nvidia-smi topo -m` reports NV4, `nvlink -s` shows 4 links at 14.062 GB/s per GPU (56.248 GB/s unidirectional ceiling); NVLink training/reporting under `nvidia_rs` was not established (see §3). PCIe Gen4 x8 current / Gen4 x16 max on both cards; BAR1 32 GiB on `0b` (ReBAR enabled in firmware) |
+| Link / bus | NV4 bridge attached — observed under the stock `620.85.02` reference: `nvidia-smi topo -m` reports NV4, `nvidia-smi nvlink -s` shows 4 links at 14.062 GB/s per GPU (56.248 GB/s unidirectional ceiling); NVLink training/reporting under `nvidia_rs` was not established (see §3). PCIe Gen4 x8 current / Gen4 x16 max on both cards; BAR1 32 GiB on `0b` (ReBAR enabled in firmware) |
 | Host CPU | AMD Ryzen 9 5950X |
 | OS / kernel | EndeavourOS (Arch) with CachyOS repos; Linux `7.3.8-1-cachyos` |
 | IOMMU | AMD-Vi (`ivhd0`), enabled; GPU functions in isolated groups 28 (`0b`) / 29 (`0c`); boot logged `iommu: Default domain type: Translated` |

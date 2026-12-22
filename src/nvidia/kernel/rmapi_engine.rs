@@ -968,6 +968,24 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
     }
 }
 
+fn live_irq_unmask_with_io(
+    irq: &LiveIrqContext,
+    pci: *mut c_void,
+    io: &mut impl RegisterIo,
+) -> i32 {
+    let active = irq.active_mask.load(Ordering::Acquire);
+    // `active` already excludes every quarantined bank in `stuck_mask`; re-enabling
+    // `active` preserves any partial quarantine (e.g. PFIFO or HUB) while restoring all
+    // surviving healthy stall banks after `quiesce_irq_handle`.
+    if pci.is_null() || active == 0 {
+        return -5;
+    }
+    let _ = io.write32(XVE_EOI, 0);
+    let _ = io.write32(PMC_INTR_EN_SET_0, active);
+    irq.armed.store(true, Ordering::SeqCst);
+    0
+}
+
 unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
     unsafe {
         if ctx.is_null() {
@@ -975,16 +993,8 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         }
         let irq = &*ctx.cast::<LiveIrqContext>();
         let pci = irq.pci.load(Ordering::Acquire);
-        let active = irq.active_mask.load(Ordering::Acquire);
-        let stuck = irq.stuck_mask.load(Ordering::Acquire);
-        if pci.is_null() || active == 0 || (stuck & !PMC_BIT_HUB) != 0 {
-            return -5;
-        }
         let mut irq_io = IrqTopIo(pci);
-        let _ = irq_io.write32(XVE_EOI, 0);
-        let _ = irq_io.write32(PMC_INTR_EN_SET_0, active);
-        irq.armed.store(true, Ordering::SeqCst);
-        0
+        live_irq_unmask_with_io(irq, pci, &mut irq_io)
     }
 }
 
@@ -9044,10 +9054,7 @@ impl LiveEngine {
                     }
                 }
             }
-            let fstat = self.rd32(0x10_0e60);
-            if fstat != 0 && fstat != u32::MAX {
-                self.wr32(0x10_0e60, 0x8000_0000);
-            }
+            self.clear_mmu_fault_status_on_rc();
         }
         let pre_clear = if gr_reset_in_flight {
             PgraphClearStatus::IoError
@@ -9146,9 +9153,7 @@ impl LiveEngine {
         self.wr32(MMU_INVALIDATE_PDB_REG, 0);
         self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
         if cancel_mmu_faults {
-            if self.rd32(0x10_0e60) != 0 {
-                self.wr32(0x10_0e60, 0x8000_0000);
-            }
+            self.clear_mmu_fault_status_on_rc();
             // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
             // are un-cancelled and all TLB entries are flushed.
             self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
@@ -9295,20 +9300,15 @@ impl LiveEngine {
             })
     }
 
-    /// Captures and queues any latched GV100 non-replayable HUB MMU fault (`0x100e4c..0x100e60`,
-    /// `MMU_FAULT_STATUS.VALID`) for deferred Xid 31 RC recovery before W1C-clearing `VALID`.
-    ///
-    /// Keeps a single owner for snapshot-through-acknowledgment: when live HUB IRQ servicing is
-    /// armed (`hub_irq_live()`), defers to the threaded IRQ handler instead of racing on `VALID`.
+    /// Single-owner GV100 non-replayable HUB MMU fault capture-and-ack (`0x100e4c..0x100e60`).
+    /// Caller must ensure `self.pci` is non-null and `live_irq_thread` is not concurrently
+    /// servicing HUB faults (either `!self.hub_irq_live()` or `self.irq_handle` is quiesced).
     /// Leaves `VALID` latched in hardware when the per-GPU deferred RC ring is full for an
     /// attributable fault (`inst_ptr != 0`), marking `poll_retry_needed` so the worker polls
     /// again once ring space opens. Unattributable faults (`inst_ptr == 0`) go straight to the
     /// dedicated diagnostic slot (`reservation_epoch = 0`) and are cleared.
     #[inline(never)]
-    fn queue_gv100_non_replayable_mmu_fault(&self) {
-        if self.pci.is_null() || self.hub_irq_live() {
-            return;
-        }
+    fn capture_and_ack_gv100_mmu_fault_exclusive(&self) {
         let mut io = IrqCheckedIo(self.pci);
         // Stock 580.178.04 `kgmmuServicePriFaults_GV100` (`bNonReplayBufDis` path,
         // stock divergence SD-32) reads and clears one latched PRI fault per service pass.
@@ -9349,6 +9349,81 @@ impl LiveEngine {
         let _ = ack_non_replayable_mmu_fault(&mut io);
     }
 
+    /// Captures and queues any latched GV100 non-replayable HUB MMU fault (`0x100e4c..0x100e60`,
+    /// `MMU_FAULT_STATUS.VALID`) for deferred Xid 31 RC recovery before W1C-clearing `VALID`.
+    ///
+    /// Keeps a single owner for snapshot-through-acknowledgment: when live HUB IRQ servicing is
+    /// armed (`hub_irq_live()`), defers to the threaded IRQ handler instead of racing on `VALID`.
+    #[inline(never)]
+    fn queue_gv100_non_replayable_mmu_fault(&self) {
+        if self.pci.is_null() || self.hub_irq_live() {
+            return;
+        }
+        self.capture_and_ack_gv100_mmu_fault_exclusive();
+    }
+
+    /// Clears `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`) during synchronous RC recovery:
+    /// on GV100, captures and queues any latched non-replayable fault first (withholding the
+    /// destructive W1C if the RC ring is full or IRQ quiesce fails); on non-GV100, W1C-clears
+    /// any readable non-zero status directly.
+    #[inline(never)]
+    fn clear_mmu_fault_status_on_rc(&self) {
+        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            self.capture_and_clear_gv100_mmu_fault_on_rc();
+        } else {
+            let fstat = self.rd32(0x10_0e60);
+            if fstat != 0 && fstat != u32::MAX {
+                self.wr32(0x10_0e60, 0x8000_0000);
+            }
+        }
+    }
+
+    /// Runs `f` with exclusive access to the GV100 HUB MMU fault latch (`0x100e4c..0x100e60`),
+    /// quiescing and rearming `self.irq_handle` whenever live HUB IRQ servicing is armed
+    /// (`hub_irq_live()`). Returns `None` if `self.pci` is null or IRQ quiesce fails.
+    #[inline]
+    fn with_gv100_hub_latch_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        if self.pci.is_null() {
+            return None;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let mut quiesced_handle: *mut c_void = core::ptr::null_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.hub_irq_live() {
+            // SAFETY: `self.irq_handle` is the live IRQ adapter owned by this active engine
+            // under `nv_rs_rmapi_node_lock`; quiescing synchronizes out `live_irq_thread`
+            // before touching the shared HUB MMU fault latch (`0x100e4c..0x100e60`).
+            if self.irq_handle.is_null() || unsafe { quiesce_irq_handle(self.irq_handle) } != 0 {
+                return None;
+            }
+            quiesced_handle = self.irq_handle;
+        }
+        let result = f();
+        #[cfg(not(nv_rs_edu_guest))]
+        if !quiesced_handle.is_null() {
+            // SAFETY: `quiesced_handle` was successfully quiesced above and stays valid
+            // until `disarm_pgraph_irq` under `nv_rs_rmapi_node_lock`.
+            let err = unsafe { rearm_irq_handle(quiesced_handle) };
+            if err != 0 {
+                // SAFETY: `self.pci` is non-null (checked at entry) and live for this engine.
+                unsafe { note_irq_rearm_failure(self.pci, err) };
+            }
+        }
+        Some(result)
+    }
+
+    /// Synchronous RC-path counterpart to [`Self::queue_gv100_non_replayable_mmu_fault`]:
+    /// obtains exclusive ownership over the HUB latch (quiescing `self.irq_handle` if live HUB
+    /// IRQ servicing was not already quiesced by the caller) and captures/queues any latched
+    /// fault before W1C-clearing `VALID`, withholding the destructive W1C clear if the deferred
+    /// RC ring is full or IRQ quiesce fails.
+    #[inline(never)]
+    fn capture_and_clear_gv100_mmu_fault_on_rc(&self) {
+        let _ = self.with_gv100_hub_latch_exclusive(|| {
+            self.capture_and_ack_gv100_mmu_fault_exclusive();
+        });
+    }
+
     /// Drains and retires any latched GV100 non-replayable HUB MMU fault targeting
     /// `inst_ptr` before its instance block is returned to the allocator, preventing a
     /// deferred capture from later misattributing the fault to a successor channel that
@@ -9365,90 +9440,80 @@ impl LiveEngine {
         if self.pci.is_null() || inst_ptr == 0 {
             return true;
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let mut quiesced_handle: *mut c_void = core::ptr::null_mut();
-        #[cfg(not(nv_rs_edu_guest))]
-        if self.hub_irq_live() {
-            // SAFETY: `self.irq_handle` is the live IRQ adapter owned by this active engine
-            // under `nv_rs_rmapi_node_lock`; quiescing synchronizes out `live_irq_thread`
-            // before touching the shared HUB MMU fault latch.
-            if self.irq_handle.is_null() || unsafe { quiesce_irq_handle(self.irq_handle) } != 0 {
-                return false;
+        self.with_gv100_hub_latch_exclusive(|| {
+            let mut io = IrqCheckedIo(self.pci);
+            let mut last_fault: Option<NonReplayableMmuFault> = None;
+            let mut confirmed = false;
+            let mut cap_exhausted = true;
+            for _ in 0..8u8 {
+                let fault = match peek_non_replayable_mmu_fault(&mut io) {
+                    Ok(None) => {
+                        confirmed = true;
+                        cap_exhausted = false;
+                        break;
+                    }
+                    Ok(Some(f)) if f.inst_ptr != inst_ptr => {
+                        confirmed = true;
+                        cap_exhausted = false;
+                        break;
+                    }
+                    Ok(Some(f)) => f,
+                    Err(_) => {
+                        cap_exhausted = false;
+                        break;
+                    }
+                };
+                if last_fault == Some(fault) {
+                    // Stuck latch ignoring W1C: do not confirm retirement or recycle `inst_ptr`.
+                    cap_exhausted = false;
+                    break;
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if self.gpu_id != 0 {
+                    let va_hi = (fault.fault_va >> 32) as u32;
+                    let va_lo = fault.fault_va as u32;
+                    // SAFETY: pure C spinlock-protected workqueue enqueue to the dedicated
+                    // diagnostic slot (`inst_ptr = 0`, `reservation_epoch = 0`).
+                    unsafe {
+                        nv_rs_rmapi_schedule_pgraph_rc_fault(
+                            self.gpu_id,
+                            self.runtime_gen,
+                            0,
+                            XID_MMU_FAULT,
+                            va_hi,
+                            va_lo,
+                            fault.fault_info,
+                            0,
+                        );
+                    }
+                }
+                if ack_non_replayable_mmu_fault(&mut io).is_err() {
+                    cap_exhausted = false;
+                    break;
+                }
+                last_fault = Some(fault);
             }
-            quiesced_handle = self.irq_handle;
-        }
-        let mut io = IrqCheckedIo(self.pci);
-        let mut last_fault: Option<NonReplayableMmuFault> = None;
-        let mut confirmed = false;
-        let mut cap_exhausted = true;
-        for _ in 0..8u8 {
-            let fault = match peek_non_replayable_mmu_fault(&mut io) {
-                Ok(None) => {
-                    confirmed = true;
-                    cap_exhausted = false;
-                    break;
+            // Only if all 8 iterations acknowledged distinct matching latches without error,
+            // verify the slot is now clear of `inst_ptr` before allowing reuse.
+            if !confirmed && cap_exhausted {
+                if let Ok(next) = peek_non_replayable_mmu_fault(&mut io) {
+                    if next.is_none_or(|f| f.inst_ptr != inst_ptr) {
+                        confirmed = true;
+                    }
                 }
-                Ok(Some(f)) if f.inst_ptr != inst_ptr => {
-                    confirmed = true;
-                    cap_exhausted = false;
-                    break;
-                }
-                Ok(Some(f)) => f,
-                Err(_) => {
-                    cap_exhausted = false;
-                    break;
-                }
-            };
-            if last_fault == Some(fault) {
-                // Stuck latch ignoring W1C: do not confirm retirement or recycle `inst_ptr`.
-                cap_exhausted = false;
-                break;
             }
+            // Cancel any deferred RC request for `inst_ptr` that `live_irq_thread` may have
+            // published right before `quiesce_irq_handle` synchronized it out, before rearming
+            // the IRQ or returning `confirmed = true` to recycle `inst_ptr`.
             #[cfg(not(nv_rs_edu_guest))]
             if self.gpu_id != 0 {
-                let va_hi = (fault.fault_va >> 32) as u32;
-                let va_lo = fault.fault_va as u32;
-                // SAFETY: pure C spinlock-protected workqueue enqueue to the dedicated
-                // diagnostic slot (`inst_ptr = 0`, `reservation_epoch = 0`).
-                unsafe {
-                    nv_rs_rmapi_schedule_pgraph_rc_fault(
-                        self.gpu_id,
-                        self.runtime_gen,
-                        0,
-                        XID_MMU_FAULT,
-                        va_hi,
-                        va_lo,
-                        fault.fault_info,
-                        0,
-                    );
-                }
+                // SAFETY: pure C spinlock-protected cancellation of queued/in-flight RC requests
+                // for `(self.gpu_id, inst_ptr)` while `self.irq_handle` is quiesced.
+                unsafe { nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(self.gpu_id, inst_ptr) };
             }
-            if ack_non_replayable_mmu_fault(&mut io).is_err() {
-                cap_exhausted = false;
-                break;
-            }
-            last_fault = Some(fault);
-        }
-        // Only if all 8 iterations acknowledged distinct matching latches without error,
-        // verify the slot is now clear of `inst_ptr` before allowing reuse.
-        if !confirmed && cap_exhausted {
-            if let Ok(next) = peek_non_replayable_mmu_fault(&mut io) {
-                if next.is_none_or(|f| f.inst_ptr != inst_ptr) {
-                    confirmed = true;
-                }
-            }
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        if !quiesced_handle.is_null() {
-            // SAFETY: `quiesced_handle` was successfully quiesced above and stays valid
-            // until `disarm_pgraph_irq` under `nv_rs_rmapi_node_lock`.
-            let err = unsafe { rearm_irq_handle(quiesced_handle) };
-            if err != 0 {
-                // SAFETY: `self.pci` is non-null (checked at entry) and live for this engine.
-                unsafe { note_irq_rearm_failure(self.pci, err) };
-            }
-        }
-        confirmed
+            confirmed
+        })
+        .unwrap_or(false)
     }
 
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`), GV100 non-replayable
@@ -25589,13 +25654,91 @@ mod tests {
         });
         assert!(!eng.retire_gv100_mmu_fault_for_inst(0x0000_0003_abcd_0000));
 
+        // All-ones MMU_FAULT_STATUS (0x100e60 == u32::MAX) must also fail retirement rather
+        // than being treated as an empty latch.
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e60, u32::MAX);
+            m.plain_regs.insert(0x10_0e54, 0xabcd_0000);
+        });
+        assert!(!eng.retire_gv100_mmu_fault_for_inst(0x0000_0003_abcd_0000));
+
         mock.with(|m| {
             m.plain_regs.insert(0x10_0e60, 0);
             m.plain_regs.insert(0x10_0e54, 0xabcd_0000);
         });
         assert!(eng.retire_gv100_mmu_fault_for_inst(0x0000_0003_abcd_0000));
 
-        // 5. Teardown drop helper clears 0x100e60 without queueing RC work.
+        // 5. Synchronous RC recovery (`rc_clear_engine_faults` with `cancel_mmu_faults = true`)
+        //    captures and clears a latched HUB fault when the ring has capacity, and withholds
+        //    the destructive 0x100e60 W1C clear when the ring is full.
+        RC_RING_FULL.with(|f| f.set(true));
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x100, 0);
+            m.plain_regs.insert(0x2140, 0);
+            m.plain_regs.insert(0x10_0e60, 0x8000_0002);
+            m.plain_regs.insert(0x10_0e4c, 0x1234_5001);
+            m.plain_regs.insert(0x10_0e50, 0x0000_007f);
+            m.plain_regs.insert(0x10_0e54, 0xabcd_0000);
+            m.plain_regs.insert(0x10_0e58, 0x0000_0003);
+            m.plain_regs.insert(0x10_0e5c, 0xdead_beef);
+            m.reg_writes.clear();
+        });
+        let _ = eng.rc_clear_engine_faults(0, true, false, 0, &|_| false, None);
+        RC_RING_FULL.with(|f| f.set(false));
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert!(mock_writes_to(0x10_0e60).is_empty());
+
+        mock.with(|m| {
+            m.reg_writes.clear();
+            // Step 2 observes the latched fault and W1C-clears VALID; Step 5 observes VALID==0.
+            m.read_seq.insert(
+                0x10_0e60,
+                std::collections::VecDeque::from([0x8000_0002, 0]),
+            );
+        });
+        let _ = eng.rc_clear_engine_faults(0, true, false, 0, &|_| false, None);
+        mock.with(|m| {
+            m.read_seq.remove(&0x10_0e60);
+        });
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(
+                0x0000_0003_abcd_0000,
+                XID_MMU_FAULT,
+                0x0000_007f,
+                0x1234_5000,
+                0xdead_beef,
+            )]
+        );
+        assert!(mock_writes_to(0x10_0e60).contains(&0x8000_0000));
+
+        // 6. Partial stall-bank quarantine (e.g. PFIFO stuck while HUB | PGRAPH survive):
+        //    `live_irq_unmask_with_io` restores the surviving `active_mask` without lifting
+        //    the quarantine, and refuses only when no active stall banks remain (`active_mask == 0`).
+        let ctx = LiveIrqContext::new();
+        ctx.pci.store(mock.pci(), Ordering::Release);
+        ctx.active_mask
+            .store(PMC_BIT_HUB | PMC_BIT_PGRAPH, Ordering::Release);
+        ctx.stuck_mask.store(PMC_BIT_PFIFO, Ordering::Release);
+        ctx.armed.store(false, Ordering::Release);
+        mock.with(|m| m.reg_writes.clear());
+        let mut io = IrqCheckedIo(mock.pci());
+        let unmask_rc = live_irq_unmask_with_io(&ctx, mock.pci(), &mut io);
+        assert_eq!(unmask_rc, 0);
+        assert!(ctx.armed.load(Ordering::Acquire));
+        assert!(
+            mock_writes_to(u64::from(PMC_INTR_EN_SET_0)).contains(&(PMC_BIT_HUB | PMC_BIT_PGRAPH))
+        );
+
+        ctx.active_mask.store(0, Ordering::Release);
+        ctx.armed.store(false, Ordering::Release);
+        let empty_rc = live_irq_unmask_with_io(&ctx, mock.pci(), &mut io);
+        assert_eq!(empty_rc, -5);
+        assert!(!ctx.armed.load(Ordering::Acquire));
+
+        // 7. Teardown drop helper clears 0x100e60 without queueing RC work.
         SCHEDULED_RC.with(|v| v.borrow_mut().clear());
         mock.with(|m| {
             m.plain_regs.insert(0x10_0e60, 0x8000_0002);

@@ -774,7 +774,10 @@ pub fn peek_non_replayable_mmu_fault(
     io: &mut impl RegisterIo,
 ) -> Result<Option<NonReplayableMmuFault>, NvStatus> {
     let fstat = io.read32(MMU_FAULT_STATUS)?;
-    if fstat == u32::MAX || (fstat & MMU_FAULT_STATUS_VALID) == 0 {
+    if fstat == u32::MAX {
+        return Err(NvStatus(0x0000_0065));
+    }
+    if (fstat & MMU_FAULT_STATUS_VALID) == 0 {
         return Ok(None);
     }
     let addr_lo = io.read32(MMU_FAULT_ADDR_LO)?;
@@ -3223,6 +3226,15 @@ mod tests {
         gpu.regs.insert(MMU_FAULT_INST_LO, 0x1234_5000);
         gpu.regs.insert(MMU_FAULT_INST_HI, u32::MAX);
         gpu.regs.insert(MMU_FAULT_INFO, 0x0000_0001);
+        assert_eq!(
+            poll_non_replayable_mmu_fault(&mut gpu),
+            Err(NvStatus(0x0000_0065))
+        );
+        assert!(!gpu.cleared);
+
+        // An unreadable all-ones MMU_FAULT_STATUS must be distinguished from VALID==0 so
+        // callers never mistake bus loss for an empty fault latch.
+        gpu.regs.insert(MMU_FAULT_STATUS, u32::MAX);
         assert_eq!(
             poll_non_replayable_mmu_fault(&mut gpu),
             Err(NvStatus(0x0000_0065))
